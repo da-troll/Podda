@@ -5,8 +5,8 @@ import type { User } from '../types';
 interface AuthContextType {
   user: User | null;
   loading: boolean;
-  notLinked: boolean; // HIVE-1526: signed in to Authentik, but no Podda account is linked
-  login: (username: string, password: string) => Promise<void>;
+  notLinked: boolean; // Authentik user with no linked Podda account
+  signIn: () => void;
   logout: () => Promise<void>;
 }
 
@@ -33,21 +33,31 @@ export function useAuthState(): AuthContextType {
     return () => window.removeEventListener('podda:not-linked', onNotLinked);
   }, []);
 
-  const login = async (username: string, password: string) => {
-    const u = await api.login(username, password);
-    setUser(u as User);
+  const signIn = () => {
+    const native = (window as any).__poddaAuth;
+    if (isNativeApp() && native?.signIn) {
+      native.signIn();
+      return;
+    }
+    window.location.href = '/api/auth/login';
   };
 
   const logout = async () => {
     const native = (window as any).__poddaAuth;
-    if (isNativeApp() && native?.signOut) { await native.signOut(); setUser(null); return; }
-    await api.logout();
-    // signed in through Authentik on the web: end that session too, or the next load signs back in
-    if (user?.authMethod === 'authentik-web') { window.location.href = '/outpost.goauthentik.io/sign_out'; return; }
+    if (isNativeApp() && native?.signOut) {
+      await native.signOut();
+      setUser(null);
+      return;
+    }
+    const res = await api.logout().catch(() => ({ ok: true as const, logoutUrl: undefined }));
+    if (user?.authMethod === 'authentik-web' && res.logoutUrl) {
+      window.location.href = res.logoutUrl;
+      return;
+    }
     setUser(null);
   };
 
-  return { user, loading, notLinked, login, logout };
+  return { user, loading, notLinked, signIn, logout };
 }
 
 export { AuthContext };

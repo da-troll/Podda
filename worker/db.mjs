@@ -1,29 +1,63 @@
-const { Pool } = require('pg');
+import { Client } from 'pg';
 
-const pool = new Pool();
+/**
+ * Per-request PostgreSQL client wrapper safe for Cloudflare Workers + Hyperdrive.
+ * Connects lazily on first query/transaction and must be closed at request end.
+ */
+export function createDb(connectionString) {
+  let client = null;
+  let connected = false;
 
-async function initDB() {
-  const client = await pool.connect();
-  try {
-    await client.query('BEGIN');
+  async function ensureConnected() {
+    if (!client) {
+      if (!connectionString) throw new Error('Database connection string is not configured');
+      client = new Client({ connectionString });
+    }
+    if (!connected) {
+      await client.connect();
+      connected = true;
+    }
+    return client;
+  }
 
-    // Session table (connect-pg-simple)
-    await client.query(`
-      CREATE TABLE IF NOT EXISTS "session" (
-        "sid" VARCHAR NOT NULL COLLATE "default",
-        "sess" JSON NOT NULL,
-        "expire" TIMESTAMPTZ(6) NOT NULL,
-        CONSTRAINT "session_pkey" PRIMARY KEY ("sid")
-      );
-      CREATE INDEX IF NOT EXISTS "IDX_session_expire" ON "session" ("expire");
-    `);
+  return {
+    async query(text, params) {
+      const c = await ensureConnected();
+      return c.query(text, params);
+    },
+    async transaction(fn) {
+      const c = await ensureConnected();
+      await c.query('BEGIN');
+      try {
+        const result = await fn(c);
+        await c.query('COMMIT');
+        return result;
+      } catch (err) {
+        await c.query('ROLLBACK').catch(() => {});
+        throw err;
+      }
+    },
+    async close() {
+      if (client && connected) {
+        connected = false;
+        await client.end().catch(() => {});
+      }
+      client = null;
+    },
+  };
+}
 
-    // Users
+/**
+ * Idempotent database schema + data migrations.
+ * Run once during deployment/migration via `node scripts/init-db.mjs`.
+ */
+export async function initDB(db) {
+  await db.transaction(async (client) => {
     await client.query(`
       CREATE TABLE IF NOT EXISTS users (
         id SERIAL PRIMARY KEY,
         username VARCHAR(50) UNIQUE NOT NULL,
-        password_hash VARCHAR(255) NOT NULL,
+        password_hash VARCHAR(255),
         display_name VARCHAR(100),
         first_name VARCHAR(100),
         last_name VARCHAR(100),
@@ -32,19 +66,15 @@ async function initDB() {
         created_at TIMESTAMPTZ DEFAULT NOW()
       );
     `);
-    // Migrations: add columns that may not exist on older installs
     await client.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS first_name VARCHAR(100)`);
     await client.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS last_name VARCHAR(100)`);
     await client.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS email VARCHAR(255) UNIQUE`);
-    // HIVE-1526: Authentik identity (hashed_user_id), linked in place by scripts/migrate-authentik-users.cjs;
-    // password_hash goes nullable for the Phase 6 password removal (HIVE-1529).
     await client.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS authentik_uid VARCHAR(255) UNIQUE`);
     await client.query(`ALTER TABLE users ALTER COLUMN password_hash DROP NOT NULL`);
-
     await client.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS channel_sort VARCHAR(10) NOT NULL DEFAULT 'newest'`);
     await client.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS channel_hide_completed BOOLEAN NOT NULL DEFAULT FALSE`);
+    await client.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS remember_scroll BOOLEAN NOT NULL DEFAULT FALSE`);
 
-    // Podcasts (shared across users)
     await client.query(`
       CREATE TABLE IF NOT EXISTS podcasts (
         id SERIAL PRIMARY KEY,
@@ -62,7 +92,6 @@ async function initDB() {
       );
     `);
 
-    // Episodes
     await client.query(`
       CREATE TABLE IF NOT EXISTS episodes (
         id SERIAL PRIMARY KEY,
@@ -81,8 +110,8 @@ async function initDB() {
       );
       CREATE INDEX IF NOT EXISTS idx_episodes_podcast_pubdate ON episodes(podcast_id, pub_date DESC);
     `);
-    // Upgrade legacy HTTP audio URLs (and BBC mediaselector /proto/http/ URLs)
-    // to HTTPS so Android WebView / HTTPS browsers don't block playback.
+
+    // Upgrade legacy HTTP audio URLs (and BBC mediaselector /proto/http/ URLs) to HTTPS.
     await client.query(`
       UPDATE episodes
       SET audio_url = REPLACE(REGEXP_REPLACE(audio_url, '^http://', 'https://', 'i'), '/proto/http/', '/proto/https/')
@@ -94,7 +123,6 @@ async function initDB() {
       WHERE audio_url ~* '^http://'
     `);
 
-    // Subscriptions (user <-> podcast)
     await client.query(`
       CREATE TABLE IF NOT EXISTS subscriptions (
         id SERIAL PRIMARY KEY,
@@ -105,7 +133,6 @@ async function initDB() {
       );
     `);
 
-    // Listen progress (per user per episode)
     await client.query(`
       CREATE TABLE IF NOT EXISTS listen_progress (
         id SERIAL PRIMARY KEY,
@@ -122,7 +149,6 @@ async function initDB() {
       CREATE INDEX IF NOT EXISTS idx_progress_user ON listen_progress(user_id);
     `);
 
-    // Play queue (ordered per user)
     await client.query(`
       CREATE TABLE IF NOT EXISTS queue (
         id SERIAL PRIMARY KEY,
@@ -135,7 +161,6 @@ async function initDB() {
       CREATE INDEX IF NOT EXISTS idx_queue_user_position ON queue(user_id, position);
     `);
 
-    // Playlists (manual and smart)
     await client.query(`
       CREATE TABLE IF NOT EXISTS playlists (
         id SERIAL PRIMARY KEY,
@@ -145,13 +170,14 @@ async function initDB() {
         rules JSONB,
         sort_order VARCHAR(20) DEFAULT 'manual',
         auto_remove_completed BOOLEAN DEFAULT TRUE,
+        remember_scroll BOOLEAN,
         created_at TIMESTAMPTZ DEFAULT NOW(),
         updated_at TIMESTAMPTZ DEFAULT NOW()
       );
       CREATE INDEX IF NOT EXISTS idx_playlists_user ON playlists(user_id);
     `);
+    await client.query(`ALTER TABLE playlists ADD COLUMN IF NOT EXISTS remember_scroll BOOLEAN`);
 
-    // Playlist episodes (manual playlist ordering)
     await client.query(`
       CREATE TABLE IF NOT EXISTS playlist_episodes (
         id SERIAL PRIMARY KEY,
@@ -164,7 +190,6 @@ async function initDB() {
       CREATE INDEX IF NOT EXISTS idx_playlist_episodes_order ON playlist_episodes(playlist_id, position);
     `);
 
-    // Feedback
     await client.query(`
       CREATE TABLE IF NOT EXISTS feedback (
         id SERIAL PRIMARY KEY,
@@ -176,7 +201,6 @@ async function initDB() {
       CREATE INDEX IF NOT EXISTS idx_feedback_created ON feedback(created_at DESC);
     `);
 
-    // Announcements (admin-created notifications for all users)
     await client.query(`
       CREATE TABLE IF NOT EXISTS announcements (
         id SERIAL PRIMARY KEY,
@@ -199,10 +223,6 @@ async function initDB() {
       );
     `);
 
-    // HIVE-1178: per-channel settings (NULL = follow the account default),
-    // remember-scroll defaults and saved scroll anchors.
-    await client.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS remember_scroll BOOLEAN NOT NULL DEFAULT FALSE`);
-    await client.query(`ALTER TABLE playlists ADD COLUMN IF NOT EXISTS remember_scroll BOOLEAN`);
     await client.query(`
       CREATE TABLE IF NOT EXISTS channel_settings (
         user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -226,7 +246,6 @@ async function initDB() {
       );
     `);
 
-    // HIVE-1180: last client + version per user and device.
     await client.query(`
       CREATE TABLE IF NOT EXISTS client_devices (
         user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -243,20 +262,5 @@ async function initDB() {
         PRIMARY KEY (user_id, device_id)
       );
     `);
-
-    await client.query('COMMIT');
-    console.log('[podda] Database schema initialized');
-  } catch (err) {
-    await client.query('ROLLBACK');
-    console.error('[podda] Database init failed:', err);
-    throw err;
-  } finally {
-    client.release();
-  }
+  });
 }
-
-module.exports = {
-  pool,
-  query: (text, params) => pool.query(text, params),
-  initDB,
-};
