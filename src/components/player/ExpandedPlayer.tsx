@@ -121,6 +121,7 @@ export function ExpandedPlayer({ onCollapse, onNavigate }: Props) {
         <div className="expanded-player-meta">
           <div className="expanded-player-title">{player.episode.title}</div>
           {podcastTitle && <div className="expanded-player-podcast">{podcastTitle}</div>}
+          {player.error && <div className="expanded-player-error" role="alert">{player.error}</div>}
         </div>
 
         <div className="expanded-player-scrub">

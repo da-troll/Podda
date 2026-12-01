@@ -119,6 +119,8 @@ export const api = {
     request(`/api/episodes/recent?limit=${limit}`),
   getEpisode: (id: number) =>
     request(`/api/episodes/${id}`),
+  getStreamToken: (id: number) =>
+    request<{ token: string }>(`/api/episodes/${id}/stream-token`, { method: 'POST' }),
 
   // Progress
   saveProgress: (episodeId: number, position: number, completed = false, isNewSession = false) =>

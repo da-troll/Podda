@@ -14,26 +14,68 @@ function createFeedParser() {
         ['itunes:image', 'itunesImage'],
         ['itunes:episode', 'itunesEpisode'],
         ['ppg:enclosureSecure', 'ppgEnclosureSecure'],
+        ['media:content', 'mediaContent'],
       ],
     },
   });
 }
 
 // Prefer an explicit HTTPS enclosure (e.g. BBC's <ppg:enclosureSecure>),
-// upgrade BBC mediaselector /proto/http/ paths to /proto/https/, and
-// upgrade plain http:// audio URLs to https:// so Android WebView / HTTPS
-// browsers don't block playback as mixed content.
+// normalize protocol-relative // URLs, upgrade BBC mediaselector /proto/http/
+// paths to /proto/https/, and upgrade plain http:// audio URLs to https:// so
+// Android WebView / HTTPS browsers don't block playback as mixed content.
 function normalizeAudioUrl(url, secureUrl) {
   const candidate = (typeof secureUrl === 'string' && /^https:\/\//i.test(secureUrl.trim()))
     ? secureUrl.trim()
     : (typeof url === 'string' ? url.trim() : '');
   if (!candidate) return null;
 
-  let normalized = candidate.replace(/^http:\/\//i, 'https://');
+  let normalized = candidate.startsWith('//')
+    ? `https:${candidate}`
+    : candidate.replace(/^http:\/\//i, 'https://');
   if (/^https:\/\/open\.live\.bbc\.co\.uk\/mediaselector\//i.test(normalized)) {
     normalized = normalized.replace(/\/proto\/http\//i, '/proto/https/');
   }
   return normalized;
+}
+
+// Extract the best audio enclosure (url, type, length) from a parsed RSS item,
+// falling back to <media:content> when <enclosure> is missing.
+function extractEnclosure(item) {
+  const secureUrl = item.ppgEnclosureSecure?.$?.url || item.ppgEnclosureSecure?.url || null;
+  if (item.enclosure?.url || secureUrl) {
+    const url = normalizeAudioUrl(item.enclosure?.url, secureUrl);
+    if (url) {
+      return {
+        url,
+        type: item.enclosure?.type || item.ppgEnclosureSecure?.$?.type || 'audio/mpeg',
+        length: item.enclosure?.length || item.ppgEnclosureSecure?.$?.length || null,
+      };
+    }
+  }
+
+  const rawMedia = item.mediaContent;
+  const mediaList = Array.isArray(rawMedia) ? rawMedia : (rawMedia ? [rawMedia] : []);
+  const audioMedia = mediaList.find((m) => {
+    const attrs = m?.$ || m;
+    if (!attrs?.url) return false;
+    return attrs.medium === 'audio'
+      || /^audio\//i.test(attrs.type || '')
+      || /\.(mp3|m4a|ogg|opus|aac)(\?|$)/i.test(attrs.url);
+  });
+  if (audioMedia) {
+    const attrs = audioMedia.$ || audioMedia;
+    const url = normalizeAudioUrl(attrs.url);
+    if (url) {
+      return {
+        url,
+        type: attrs.type || 'audio/mpeg',
+        length: attrs.fileSize || attrs.length || null,
+      };
+    }
+  }
+
+  return null;
 }
 
 // Parse iTunes duration (HH:MM:SS, MM:SS, or raw seconds) to integer seconds
@@ -80,4 +122,4 @@ async function fetchFeed(url, timeoutMs = 10000) {
   }
 }
 
-module.exports = { parseDuration, fallbackGuid, fetchFeed, createFeedParser, normalizeAudioUrl };
+module.exports = { parseDuration, fallbackGuid, fetchFeed, createFeedParser, normalizeAudioUrl, extractEnclosure };

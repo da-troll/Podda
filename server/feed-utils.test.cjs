@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert');
-const { createFeedParser, normalizeAudioUrl } = require('./feed-utils.cjs');
+const { createFeedParser, normalizeAudioUrl, extractEnclosure } = require('./feed-utils.cjs');
 
 test('normalizeAudioUrl prefers explicit HTTPS secureUrl (BBC ppg:enclosureSecure)', () => {
   const legacy = 'http://open.live.bbc.co.uk/mediaselector/6/redir/version/2.0/mediaset/audio-nondrm-download-rss/proto/http/vpid/p0pkv1z5.mp3';
@@ -24,8 +24,33 @@ test('normalizeAudioUrl upgrades plain http:// enclosures without altering unrel
     normalizeAudioUrl('https://cdn.example.com/audio.mp3'),
     'https://cdn.example.com/audio.mp3'
   );
+  assert.strictEqual(
+    normalizeAudioUrl('//cdn.example.com/protocol-relative.mp3'),
+    'https://cdn.example.com/protocol-relative.mp3'
+  );
   assert.strictEqual(normalizeAudioUrl(null), null);
   assert.strictEqual(normalizeAudioUrl(''), null);
+});
+
+test('extractEnclosure falls back to media:content when enclosure is missing', async () => {
+  const parser = createFeedParser();
+  const xml = `<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0" xmlns:media="http://search.yahoo.com/mrss/">
+      <channel>
+        <title>Media Content Feed</title>
+        <item>
+          <title>Episode 1</title>
+          <media:content url="http://cdn.example.com/ep1.mp3" fileSize="12345" type="audio/mpeg" medium="audio"/>
+          <guid>ep-1</guid>
+        </item>
+      </channel>
+    </rss>`;
+  const feed = await parser.parseString(xml);
+  assert.deepStrictEqual(extractEnclosure(feed.items[0]), {
+    url: 'https://cdn.example.com/ep1.mp3',
+    type: 'audio/mpeg',
+    length: '12345',
+  });
 });
 
 test('createFeedParser extracts BBC ppg:enclosureSecure from RSS XML', async () => {

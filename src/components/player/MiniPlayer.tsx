@@ -40,9 +40,11 @@ export function MiniPlayer({ onExpand }: Props) {
         <div className="mini-player-text">
           <div className="mini-player-title">{player.episode.title}</div>
           <div className="mini-player-subtitle">
-            {upNext
-              ? <span className="mini-player-up-next">Up next: {upNext.title}</span>
-              : <span>{player.episode.podcast_title || player.podcast?.title}</span>
+            {player.error
+              ? <span className="mini-player-error" role="alert">{player.error}</span>
+              : upNext
+                ? <span className="mini-player-up-next">Up next: {upNext.title}</span>
+                : <span>{player.episode.podcast_title || player.podcast?.title}</span>
             }
           </div>
         </div>

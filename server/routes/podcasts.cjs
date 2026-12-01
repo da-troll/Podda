@@ -1,6 +1,6 @@
 const { Router } = require('express');
 const db = require('../db.cjs');
-const { parseDuration, fallbackGuid, fetchFeed, createFeedParser, normalizeAudioUrl } = require('../feed-utils.cjs');
+const { parseDuration, fallbackGuid, fetchFeed, createFeedParser, extractEnclosure } = require('../feed-utils.cjs');
 const { requireAuth } = require('../auth.cjs');
 
 const router = Router();
@@ -45,9 +45,8 @@ async function upsertPodcastFromFeed(feedUrl, feed) {
   let newCount = 0;
 
   for (const item of items) {
-    const secureUrl = item.ppgEnclosureSecure?.$?.url || item.ppgEnclosureSecure?.url || null;
-    const audioUrl = normalizeAudioUrl(item.enclosure?.url, secureUrl);
-    if (!audioUrl) continue;
+    const enclosure = extractEnclosure(item);
+    if (!enclosure) continue;
 
     const guid = item.guid || fallbackGuid(item);
     const epArtwork = toHttps(item.itunesImage?.href || item.itunesImage?.$?.href || null);
@@ -65,9 +64,9 @@ async function upsertPodcastFromFeed(feedUrl, feed) {
         guid,
         item.title || 'Untitled Episode',
         item.contentSnippet || item.content || null,
-        audioUrl,
-        item.enclosure?.type || 'audio/mpeg',
-        item.enclosure?.length ? parseInt(item.enclosure.length, 10) : null,
+        enclosure.url,
+        enclosure.type || 'audio/mpeg',
+        enclosure.length ? parseInt(enclosure.length, 10) : null,
         parseDuration(item.itunesDuration || item.itunes?.duration),
         item.pubDate ? new Date(item.pubDate) : null,
         epArtwork,
