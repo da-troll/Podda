@@ -49,6 +49,16 @@ export function usePlayerContext() {
   return ctx;
 }
 
+// Upgrade legacy HTTP audio URLs (including BBC mediaselector /proto/http/)
+// to HTTPS so Android WebView / HTTPS browsers don't block playback.
+function normalizeAudioUrl(url: string): string {
+  let normalized = url.replace(/^http:\/\//i, 'https://');
+  if (/^https:\/\/open\.live\.bbc\.co\.uk\/mediaselector\//i.test(normalized)) {
+    normalized = normalized.replace(/\/proto\/http\//i, '/proto/https/');
+  }
+  return normalized;
+}
+
 // Smart rewind: if resuming after 12+ hours, rewind 15 seconds
 function smartRewindPosition(position: number, progressUpdatedAt?: string | null): number {
   if (!progressUpdatedAt || position <= 15) return position;
@@ -110,7 +120,7 @@ export function usePlayerState(): PlayerContextType {
       localStorage.setItem(LAST_EPISODE_KEY, JSON.stringify({ episodeId: episode.id, podcastId: podcast?.id ?? null }));
     } catch {}
 
-    audio.src = episode.audio_url;
+    audio.src = normalizeAudioUrl(episode.audio_url);
     audio.playbackRate = state.speed;
 
     const rawPos = episode.listen_position || 0;
@@ -125,7 +135,7 @@ export function usePlayerState(): PlayerContextType {
         setState(prev => ({ ...prev, playing: !audio.paused, loading: false }));
       }
     }).catch(() => {
-      if (generation === playbackGeneration.current) setState(prev => ({ ...prev, loading: false }));
+      if (generation === playbackGeneration.current) setState(prev => ({ ...prev, playing: false, loading: false }));
     });
 
     api.saveProgress(episode.id, Math.floor(startPos), false, true).catch(() => {});
@@ -190,7 +200,9 @@ export function usePlayerState(): PlayerContextType {
     const audio = audioRef.current;
     if (!audio || !state.episode) return;
     if (audio.paused) {
-      audio.play().then(() => setState(prev => ({ ...prev, playing: true })));
+      audio.play()
+        .then(() => setState(prev => ({ ...prev, playing: !audio.paused, loading: false })))
+        .catch(() => setState(prev => ({ ...prev, playing: false, loading: false })));
     } else {
       audio.pause();
       setState(prev => ({ ...prev, playing: false }));
@@ -336,12 +348,16 @@ export function usePlayerState(): PlayerContextType {
       setState(prev => ({ ...prev, duration: audio.duration || 0, loading: false }));
       audio.playbackRate = state.speed;
     };
+    const onError = () => {
+      setState(prev => ({ ...prev, playing: false, loading: false }));
+    };
 
     audio.addEventListener('play', onPlay);
     audio.addEventListener('pause', onPause);
     audio.addEventListener('timeupdate', onTimeUpdate);
     audio.addEventListener('ended', onEnded);
     audio.addEventListener('loadedmetadata', onLoadedMetadata);
+    audio.addEventListener('error', onError);
 
     return () => {
       audio.removeEventListener('play', onPlay);
@@ -349,6 +365,7 @@ export function usePlayerState(): PlayerContextType {
       audio.removeEventListener('timeupdate', onTimeUpdate);
       audio.removeEventListener('ended', onEnded);
       audio.removeEventListener('loadedmetadata', onLoadedMetadata);
+      audio.removeEventListener('error', onError);
     };
   }, [saveProgress, state.speed]);
 
@@ -439,7 +456,7 @@ export function usePlayerState(): PlayerContextType {
           ]);
           const audio = audioRef.current;
           if (!audio || !ep) return;
-          audio.src = ep.audio_url;
+          audio.src = normalizeAudioUrl(ep.audio_url);
           const startPos = ep.listen_position || 0;
           if (startPos > 0) audio.currentTime = startPos;
           setState(prev => ({

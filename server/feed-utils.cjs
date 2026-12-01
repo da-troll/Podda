@@ -1,4 +1,40 @@
 const crypto = require('crypto');
+const RSSParser = require('rss-parser');
+
+function createFeedParser() {
+  return new RSSParser({
+    customFields: {
+      feed: [
+        ['itunes:author', 'itunesAuthor'],
+        ['itunes:image', 'itunesImage'],
+        ['itunes:new-feed-url', 'itunesNewFeedUrl'],
+      ],
+      item: [
+        ['itunes:duration', 'itunesDuration'],
+        ['itunes:image', 'itunesImage'],
+        ['itunes:episode', 'itunesEpisode'],
+        ['ppg:enclosureSecure', 'ppgEnclosureSecure'],
+      ],
+    },
+  });
+}
+
+// Prefer an explicit HTTPS enclosure (e.g. BBC's <ppg:enclosureSecure>),
+// upgrade BBC mediaselector /proto/http/ paths to /proto/https/, and
+// upgrade plain http:// audio URLs to https:// so Android WebView / HTTPS
+// browsers don't block playback as mixed content.
+function normalizeAudioUrl(url, secureUrl) {
+  const candidate = (typeof secureUrl === 'string' && /^https:\/\//i.test(secureUrl.trim()))
+    ? secureUrl.trim()
+    : (typeof url === 'string' ? url.trim() : '');
+  if (!candidate) return null;
+
+  let normalized = candidate.replace(/^http:\/\//i, 'https://');
+  if (/^https:\/\/open\.live\.bbc\.co\.uk\/mediaselector\//i.test(normalized)) {
+    normalized = normalized.replace(/\/proto\/http\//i, '/proto/https/');
+  }
+  return normalized;
+}
 
 // Parse iTunes duration (HH:MM:SS, MM:SS, or raw seconds) to integer seconds
 function parseDuration(raw) {
@@ -44,4 +80,4 @@ async function fetchFeed(url, timeoutMs = 10000) {
   }
 }
 
-module.exports = { parseDuration, fallbackGuid, fetchFeed };
+module.exports = { parseDuration, fallbackGuid, fetchFeed, createFeedParser, normalizeAudioUrl };

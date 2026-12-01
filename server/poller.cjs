@@ -1,14 +1,8 @@
-const RSSParser = require('rss-parser');
 const db = require('./db.cjs');
-const { fetchFeed, parseDuration, fallbackGuid } = require('./feed-utils.cjs');
+const { fetchFeed, createFeedParser } = require('./feed-utils.cjs');
 const { upsertPodcastFromFeed } = require('./routes/podcasts.cjs');
 
-const parser = new RSSParser({
-  customFields: {
-    feed: [['itunes:author', 'itunesAuthor'], ['itunes:image', 'itunesImage'], ['itunes:new-feed-url', 'itunesNewFeedUrl']],
-    item: [['itunes:duration', 'itunesDuration'], ['itunes:image', 'itunesImage']],
-  },
-});
+const parser = createFeedParser();
 
 async function pollFeeds() {
   try {

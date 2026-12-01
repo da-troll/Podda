@@ -1,16 +1,10 @@
 const { Router } = require('express');
-const RSSParser = require('rss-parser');
 const db = require('../db.cjs');
-const { parseDuration, fallbackGuid, fetchFeed } = require('../feed-utils.cjs');
+const { parseDuration, fallbackGuid, fetchFeed, createFeedParser, normalizeAudioUrl } = require('../feed-utils.cjs');
 const { requireAuth } = require('../auth.cjs');
 
 const router = Router();
-const parser = new RSSParser({
-  customFields: {
-    feed: [['itunes:author', 'itunesAuthor'], ['itunes:image', 'itunesImage'], ['itunes:new-feed-url', 'itunesNewFeedUrl']],
-    item: [['itunes:duration', 'itunesDuration'], ['itunes:image', 'itunesImage'], ['itunes:episode', 'itunesEpisode']],
-  },
-});
+const parser = createFeedParser();
 
 const toHttps = (url) => url ? url.replace(/^http:\/\//, 'https://') : null;
 
@@ -51,7 +45,9 @@ async function upsertPodcastFromFeed(feedUrl, feed) {
   let newCount = 0;
 
   for (const item of items) {
-    if (!item.enclosure?.url) continue;
+    const secureUrl = item.ppgEnclosureSecure?.$?.url || item.ppgEnclosureSecure?.url || null;
+    const audioUrl = normalizeAudioUrl(item.enclosure?.url, secureUrl);
+    if (!audioUrl) continue;
 
     const guid = item.guid || fallbackGuid(item);
     const epArtwork = toHttps(item.itunesImage?.href || item.itunesImage?.$?.href || null);
@@ -60,21 +56,23 @@ async function upsertPodcastFromFeed(feedUrl, feed) {
       const result = await db.query(`
         INSERT INTO episodes (podcast_id, guid, title, description, audio_url, audio_type, audio_length, duration, pub_date, artwork_url)
         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-        ON CONFLICT (podcast_id, guid) DO NOTHING
-        RETURNING id
+        ON CONFLICT (podcast_id, guid) DO UPDATE SET
+          audio_url = EXCLUDED.audio_url
+        WHERE episodes.audio_url IS DISTINCT FROM EXCLUDED.audio_url
+        RETURNING (xmax = 0) AS inserted
       `, [
         podcastId,
         guid,
         item.title || 'Untitled Episode',
         item.contentSnippet || item.content || null,
-        item.enclosure.url,
-        item.enclosure.type || 'audio/mpeg',
-        item.enclosure.length ? parseInt(item.enclosure.length, 10) : null,
+        audioUrl,
+        item.enclosure?.type || 'audio/mpeg',
+        item.enclosure?.length ? parseInt(item.enclosure.length, 10) : null,
         parseDuration(item.itunesDuration || item.itunes?.duration),
         item.pubDate ? new Date(item.pubDate) : null,
         epArtwork,
       ]);
-      if (result.rows.length > 0) newCount++;
+      if (result.rows[0]?.inserted) newCount++;
     } catch (err) {
       console.error(`[podcasts] Episode upsert error (${guid}):`, err.message);
     }
