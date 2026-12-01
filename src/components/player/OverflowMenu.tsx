@@ -34,7 +34,10 @@ export function OverflowMenu({ onNavigate }: Props) {
     hapticSelection();
     const title = player.episode.title;
     const text = player.episode.podcast_title || player.podcast?.title || 'Podda';
-    const url = typeof window !== 'undefined' ? window.location.href : '';
+    const origin = typeof window !== 'undefined'
+      ? (window.PODDA_CONFIG?.serverUrl?.replace(/\/+$/, '') || window.location.origin)
+      : '';
+    const url = origin ? `${origin}/#podcast/${player.episode.podcast_id}` : '';
     try {
       if (navigator.share) {
         await navigator.share({ title, text, url });

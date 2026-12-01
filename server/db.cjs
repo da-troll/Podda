@@ -81,6 +81,18 @@ async function initDB() {
       );
       CREATE INDEX IF NOT EXISTS idx_episodes_podcast_pubdate ON episodes(podcast_id, pub_date DESC);
     `);
+    // Upgrade legacy HTTP audio URLs (and BBC mediaselector /proto/http/ URLs)
+    // to HTTPS so Android WebView / HTTPS browsers don't block playback.
+    await client.query(`
+      UPDATE episodes
+      SET audio_url = REPLACE(REGEXP_REPLACE(audio_url, '^http://', 'https://', 'i'), '/proto/http/', '/proto/https/')
+      WHERE audio_url ~* '^https?://open\\.live\\.bbc\\.co\\.uk/mediaselector/.*/proto/http/'
+    `);
+    await client.query(`
+      UPDATE episodes
+      SET audio_url = REGEXP_REPLACE(audio_url, '^http://', 'https://', 'i')
+      WHERE audio_url ~* '^http://'
+    `);
 
     // Subscriptions (user <-> podcast)
     await client.query(`

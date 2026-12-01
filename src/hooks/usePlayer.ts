@@ -16,6 +16,7 @@ interface PlayerState {
   speed: number;
   volume: number;
   loading: boolean;
+  error: string | null;
   queue: Episode[];
   queueSource: QueueSource | null;
   autoPlay: boolean;
@@ -49,6 +50,27 @@ export function usePlayerContext() {
   return ctx;
 }
 
+// Upgrade legacy HTTP / protocol-relative audio URLs (including BBC
+// mediaselector /proto/http/) to HTTPS so Android WebView / HTTPS browsers
+// don't block playback.
+function normalizeAudioUrl(url: string): string {
+  const trimmed = url.trim();
+  let normalized = trimmed.startsWith('//')
+    ? `https:${trimmed}`
+    : trimmed.replace(/^http:\/\//i, 'https://');
+  if (/^https:\/\/open\.live\.bbc\.co\.uk\/mediaselector\//i.test(normalized)) {
+    normalized = normalized.replace(/\/proto\/http\//i, '/proto/https/');
+  }
+  return normalized;
+}
+
+function buildProxyStreamUrl(episodeId: number, token: string): string {
+  const origin = typeof window !== 'undefined'
+    ? (window.PODDA_CONFIG?.serverUrl?.replace(/\/+$/, '') || '')
+    : '';
+  return `${origin}/api/episodes/${episodeId}/stream?token=${encodeURIComponent(token)}`;
+}
+
 // Smart rewind: if resuming after 12+ hours, rewind 15 seconds
 function smartRewindPosition(position: number, progressUpdatedAt?: string | null): number {
   if (!progressUpdatedAt || position <= 15) return position;
@@ -62,6 +84,7 @@ function smartRewindPosition(position: number, progressUpdatedAt?: string | null
 
 export function usePlayerState(): PlayerContextType {
   const playbackGeneration = useRef(0);
+  const proxyTriedGenRef = useRef(-1);
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const lastSavedPosRef = useRef<number>(0);
   const queueRef = useRef<Episode[]>([]);
@@ -79,6 +102,7 @@ export function usePlayerState(): PlayerContextType {
     speed: 1,
     volume: 1,
     loading: false,
+    error: null,
     queue: [],
     queueSource: null,
     autoPlay: autoPlayRef.current,
@@ -98,19 +122,49 @@ export function usePlayerState(): PlayerContextType {
     return api.saveProgress(episodeId, rounded, completed).catch(() => {});
   }, []);
 
+  // On-error fallback: if direct <audio> playback fails (e.g. HTTP-only host or
+  // https -> http redirect blocked as mixed content), retry once via Podda's
+  // server-side stream proxy before surfacing an error to the user.
+  const tryProxyFallback = useCallback((episode: Episode, resumePos: number, generation: number) => {
+    const audio = audioRef.current;
+    if (!audio || generation !== playbackGeneration.current) return;
+    if (proxyTriedGenRef.current === generation) {
+      setState(prev => ({ ...prev, playing: false, loading: false, error: 'Couldn’t play this episode' }));
+      return;
+    }
+    proxyTriedGenRef.current = generation;
+    setState(prev => ({ ...prev, loading: true, playing: false, error: null }));
+
+    api.getStreamToken(episode.id).then(({ token }) => {
+      if (generation !== playbackGeneration.current) return;
+      audio.src = buildProxyStreamUrl(episode.id, token);
+      audio.playbackRate = stateRef.current.speed;
+      if (resumePos > 0) audio.currentTime = resumePos;
+      return audio.play().then(() => {
+        if (generation === playbackGeneration.current) {
+          setState(prev => ({ ...prev, playing: !audio.paused, loading: false, error: null }));
+        }
+      });
+    }).catch((err: unknown) => {
+      if (generation !== playbackGeneration.current) return;
+      if (err instanceof DOMException && err.name === 'AbortError') return;
+      setState(prev => ({ ...prev, playing: false, loading: false, error: 'Couldn’t play this episode' }));
+    });
+  }, []);
+
   // Play an episode
   const play = useCallback((episode: Episode, podcast?: Podcast | null) => {
     const audio = audioRef.current;
     if (!audio) return;
 
     playbackGeneration.current++;
-    setState(prev => ({ ...prev, episode, podcast: podcast || prev.podcast, loading: true, playing: false }));
+    setState(prev => ({ ...prev, episode, podcast: podcast || prev.podcast, loading: true, playing: false, error: null }));
 
     try {
       localStorage.setItem(LAST_EPISODE_KEY, JSON.stringify({ episodeId: episode.id, podcastId: podcast?.id ?? null }));
     } catch {}
 
-    audio.src = episode.audio_url;
+    audio.src = normalizeAudioUrl(episode.audio_url);
     audio.playbackRate = state.speed;
 
     const rawPos = episode.listen_position || 0;
@@ -122,10 +176,12 @@ export function usePlayerState(): PlayerContextType {
     const generation = playbackGeneration.current;
     audio.play().then(() => {
       if (generation === playbackGeneration.current) {
-        setState(prev => ({ ...prev, playing: !audio.paused, loading: false }));
+        setState(prev => ({ ...prev, playing: !audio.paused, loading: false, error: null }));
       }
-    }).catch(() => {
-      if (generation === playbackGeneration.current) setState(prev => ({ ...prev, loading: false }));
+    }).catch((err: unknown) => {
+      if (generation !== playbackGeneration.current) return;
+      if (err instanceof DOMException && err.name === 'AbortError') return;
+      tryProxyFallback(episode, startPos, generation);
     });
 
     api.saveProgress(episode.id, Math.floor(startPos), false, true).catch(() => {});
@@ -140,7 +196,7 @@ export function usePlayerState(): PlayerContextType {
         }],
       });
     }
-  }, [state.speed]);
+  }, [state.speed, tryProxyFallback]);
 
   // Keep playRef current so onEnded can always call the latest play()
   useEffect(() => {
@@ -190,13 +246,22 @@ export function usePlayerState(): PlayerContextType {
     const audio = audioRef.current;
     if (!audio || !state.episode) return;
     if (audio.paused) {
-      audio.play().then(() => setState(prev => ({ ...prev, playing: true })));
+      const ep = state.episode;
+      const resumePos = audio.currentTime || state.position || 0;
+      const generation = playbackGeneration.current;
+      setState(prev => ({ ...prev, error: null }));
+      audio.play()
+        .then(() => setState(prev => ({ ...prev, playing: !audio.paused, loading: false, error: null })))
+        .catch((err: unknown) => {
+          if (err instanceof DOMException && err.name === 'AbortError') return;
+          tryProxyFallback(ep, resumePos, generation);
+        });
     } else {
       audio.pause();
       setState(prev => ({ ...prev, playing: false }));
       if (state.episode) saveProgress(state.episode.id, audio.currentTime);
     }
-  }, [state.episode, saveProgress]);
+  }, [state.episode, state.position, saveProgress, tryProxyFallback]);
 
   const seek = useCallback((time: number) => {
     const audio = audioRef.current;
@@ -284,7 +349,7 @@ export function usePlayerState(): PlayerContextType {
 
     // Native notification controls operate on <audio> directly. Treat its
     // events as authoritative so controls and periodic saving stay in sync.
-    const onPlay = () => setState(prev => ({ ...prev, playing: !audio.paused, loading: false }));
+    const onPlay = () => setState(prev => ({ ...prev, playing: !audio.paused, loading: false, error: null }));
     const onPause = () => {
       setState(prev => ({ ...prev, playing: false }));
       const current = stateRef.current.episode;
@@ -336,12 +401,18 @@ export function usePlayerState(): PlayerContextType {
       setState(prev => ({ ...prev, duration: audio.duration || 0, loading: false }));
       audio.playbackRate = state.speed;
     };
+    const onError = () => {
+      const current = stateRef.current;
+      if (!current.episode || !audio.src) return;
+      tryProxyFallback(current.episode, audio.currentTime || current.position || 0, playbackGeneration.current);
+    };
 
     audio.addEventListener('play', onPlay);
     audio.addEventListener('pause', onPause);
     audio.addEventListener('timeupdate', onTimeUpdate);
     audio.addEventListener('ended', onEnded);
     audio.addEventListener('loadedmetadata', onLoadedMetadata);
+    audio.addEventListener('error', onError);
 
     return () => {
       audio.removeEventListener('play', onPlay);
@@ -349,8 +420,9 @@ export function usePlayerState(): PlayerContextType {
       audio.removeEventListener('timeupdate', onTimeUpdate);
       audio.removeEventListener('ended', onEnded);
       audio.removeEventListener('loadedmetadata', onLoadedMetadata);
+      audio.removeEventListener('error', onError);
     };
-  }, [saveProgress, state.speed]);
+  }, [saveProgress, state.speed, tryProxyFallback]);
 
   // Periodic progress save (every 15s)
   useEffect(() => {
@@ -439,7 +511,7 @@ export function usePlayerState(): PlayerContextType {
           ]);
           const audio = audioRef.current;
           if (!audio || !ep) return;
-          audio.src = ep.audio_url;
+          audio.src = normalizeAudioUrl(ep.audio_url);
           const startPos = ep.listen_position || 0;
           if (startPos > 0) audio.currentTime = startPos;
           setState(prev => ({
@@ -486,6 +558,7 @@ export function usePlayerState(): PlayerContextType {
       position: 0,
       duration: 0,
       loading: false,
+      error: null,
       queue: [],
       queueSource: null,
       sleepTimer: null,

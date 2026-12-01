@@ -345,6 +345,7 @@ img { display: block; max-width: 100%; }
 .mini-player-title { font-size: 0.9rem; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .mini-player-subtitle { font-size: 0.75rem; color: var(--text-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .mini-player-up-next { color: var(--accent); opacity: 0.85; }
+.mini-player-error { color: var(--danger); }
 .mini-player-btn {
   width: 44px; height: 44px; display: grid; place-items: center;
   color: var(--text); border-radius: 50%; flex-shrink: 0;
@@ -409,6 +410,9 @@ img { display: block; max-width: 100%; }
 .expanded-player-podcast {
   margin-top: 6px; font-size: 0.9rem; color: var(--text-muted);
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.expanded-player-error {
+  margin-top: 10px; font-size: 0.85rem; color: var(--danger);
 }
 
 .expanded-player-scrub { }
