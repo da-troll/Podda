@@ -36,36 +36,46 @@ export async function upsertPodcastFromFeed(db, feedUrl, feed) {
   const items = feed.items || [];
   let newCount = 0;
 
+  // One multi-row upsert per chunk instead of one query per item: per-item
+  // queries cost ~1300 Hyperdrive queries per poll run and exhausted the
+  // daily Hyperdrive query cap by ~08:00 Oslo every day (2026-12-04).
+  const rows = [];
+  const seen = new Set();
   for (const item of items) {
     const enclosure = extractEnclosure(item);
     if (!enclosure) continue;
-
     const guid = item.guid || fallbackGuid(item);
-    const epArtwork = toHttps(item.itunesImage || null);
+    if (seen.has(guid)) continue; // a duplicate guid would abort the whole statement
+    seen.add(guid);
+    rows.push([
+      guid,
+      item.title || 'Untitled Episode',
+      item.description || null,
+      enclosure.url,
+      enclosure.type || 'audio/mpeg',
+      enclosure.length ? (Number.isFinite(parseInt(enclosure.length, 10)) ? parseInt(enclosure.length, 10) : null) : null,
+      parseDuration(item.itunesDuration),
+      item.pubDate && !isNaN(new Date(item.pubDate)) ? new Date(item.pubDate).toISOString() : null,
+      toHttps(item.itunesImage || null),
+    ]);
+  }
 
+  const CHUNK = 500;
+  for (let i = 0; i < rows.length; i += CHUNK) {
+    const chunk = rows.slice(i, i + CHUNK);
+    const col = (k) => chunk.map((r) => r[k]);
     try {
       const result = await db.query(`
         INSERT INTO episodes (podcast_id, guid, title, description, audio_url, audio_type, audio_length, duration, pub_date, artwork_url)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+        SELECT $1, * FROM unnest($2::text[], $3::text[], $4::text[], $5::text[], $6::text[], $7::bigint[], $8::int[], $9::timestamptz[], $10::text[])
         ON CONFLICT (podcast_id, guid) DO UPDATE SET
           audio_url = EXCLUDED.audio_url
         WHERE episodes.audio_url IS DISTINCT FROM EXCLUDED.audio_url
         RETURNING (xmax = 0) AS inserted
-      `, [
-        podcastId,
-        guid,
-        item.title || 'Untitled Episode',
-        item.description || null,
-        enclosure.url,
-        enclosure.type || 'audio/mpeg',
-        enclosure.length ? parseInt(enclosure.length, 10) : null,
-        parseDuration(item.itunesDuration),
-        item.pubDate ? new Date(item.pubDate) : null,
-        epArtwork,
-      ]);
-      if (result.rows[0]?.inserted) newCount++;
+      `, [podcastId, col(0), col(1), col(2), col(3), col(4), col(5), col(6), col(7), col(8)]);
+      newCount += result.rows.filter((r) => r.inserted).length;
     } catch (err) {
-      console.error(`[podcasts] Episode upsert error (${guid}):`, err.message);
+      console.error(`[podcasts] Episode batch upsert error (podcast ${podcastId}, ${chunk.length} items):`, err.message);
     }
   }
 
