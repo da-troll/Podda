@@ -6,6 +6,7 @@ interface AuthContextType {
   user: User | null;
   loading: boolean;
   notLinked: boolean; // Authentik user with no linked Podda account
+  dbUnavailable: boolean; // the Worker answered 503 db_unavailable
   signIn: () => void;
   logout: () => Promise<void>;
 }
@@ -22,15 +23,21 @@ export function useAuthState(): AuthContextType {
   const [user, setUser] = useState<User | null>(null);
   const [loading, setLoading] = useState(true);
   const [notLinked, setNotLinked] = useState(false);
+  const [dbUnavailable, setDbUnavailable] = useState(false);
 
   useEffect(() => {
     const onNotLinked = () => setNotLinked(true);
+    const onDbUnavailable = () => setDbUnavailable(true);
     window.addEventListener('podda:not-linked', onNotLinked);
+    window.addEventListener('podda:db-unavailable', onDbUnavailable);
     api.me()
       .then((u) => setUser((u as User) ?? null))
       .catch(() => setUser(null))
       .finally(() => setLoading(false));
-    return () => window.removeEventListener('podda:not-linked', onNotLinked);
+    return () => {
+      window.removeEventListener('podda:not-linked', onNotLinked);
+      window.removeEventListener('podda:db-unavailable', onDbUnavailable);
+    };
   }, []);
 
   const signIn = () => {
@@ -57,7 +64,7 @@ export function useAuthState(): AuthContextType {
     setUser(null);
   };
 
-  return { user, loading, notLinked, signIn, logout };
+  return { user, loading, notLinked, dbUnavailable, signIn, logout };
 }
 
 export { AuthContext };

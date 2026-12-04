@@ -16,6 +16,31 @@ import { createChannelSettingsRoutes } from './routes/channel-settings.mjs';
 import { createScrollRoutes } from './routes/scroll.mjs';
 import { createDevicesRoutes } from './routes/devices.mjs';
 
+export const DB_UNAVAILABLE = {
+  error: "Can't reach data right now. Podda's database is unavailable; try again in a little while.",
+  code: 'db_unavailable',
+};
+
+// A browser navigation (the OIDC callback, a reload) gets a readable page; API calls get JSON.
+function dbUnavailableResponse(c) {
+  const headers = { 'Retry-After': '300', 'Cache-Control': 'no-store' };
+  if ((c.req.header('Accept') || '').includes('text/html')) {
+    return new Response(
+      '<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
+      + '<title>Podda: can\'t reach data</title>'
+      + '<body style="font-family:system-ui,sans-serif;max-width:32rem;margin:15vh auto;padding:0 1.5rem;line-height:1.5">'
+      + '<h1 style="font-size:1.25rem">Can\'t reach data right now</h1>'
+      + '<p>Podda\'s database is unavailable. Your library is safe; try again in a little while.</p>'
+      + '<p><a href="/">Try again</a></p></body>',
+      { status: 503, headers: { ...headers, 'Content-Type': 'text/html; charset=utf-8' } },
+    );
+  }
+  return new Response(JSON.stringify(DB_UNAVAILABLE), {
+    status: 503,
+    headers: { ...headers, 'Content-Type': 'application/json' },
+  });
+}
+
 export function createApp({
   createDbFn = createDb,
   verifyBearerFn,
@@ -25,16 +50,23 @@ export function createApp({
 } = {}) {
   const app = new Hono();
 
-  // Per-request DB lifecycle (Hyperdrive in production, DATABASE_URL in local dev)
+  // Per-request DB lifecycle (Hyperdrive in production, DATABASE_URL in local dev).
+  // HIVE-1959: when the database was unreachable during this request, any 5xx
+  // the route produced (most catch and return a generic 500) becomes a clear 503.
   app.use('/api/*', async (c, next) => {
     const connStr = c.env?.HYPERDRIVE?.connectionString || c.env?.DATABASE_URL;
     const db = createDbFn(connStr);
     c.set('db', db);
     try {
       await next();
+    } catch (err) {
+      if (!err?.dbUnavailable) throw err;
+      c.res = dbUnavailableResponse(c);
+      return;
     } finally {
       await db.close();
     }
+    if (db.unavailable && c.res.status >= 500) c.res = dbUnavailableResponse(c);
   });
 
   // Identity resolution (Authentik mobile Bearer JWT or Worker-signed web session cookie)
@@ -83,7 +115,7 @@ export default {
     const run = (async () => {
       try {
         const stats = await pollFeeds(db);
-        console.log(`[poller] Cron complete: checked=${stats.checked} updated=${stats.updated} failed=${stats.failed}`);
+        console.log(`[poller] Cron complete: checked=${stats.checked} updated=${stats.updated} unchanged=${stats.unchanged} failed=${stats.failed}`);
       } catch (err) {
         console.error('[poller] Cron error:', err.message);
       } finally {

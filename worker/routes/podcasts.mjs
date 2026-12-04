@@ -1,15 +1,19 @@
 import { Hono } from 'hono';
 import { requireAuth } from '../auth.mjs';
+import { ensureFeedCacheColumns } from '../db.mjs';
 import { parseDuration, fallbackGuid, fetchFeed, parseFeedXml, extractEnclosure } from '../feed-utils.mjs';
 
 const toHttps = (url) => (url ? url.replace(/^http:\/\//i, 'https://') : null);
 
-export async function upsertPodcastFromFeed(db, feedUrl, feed) {
+// cache: the poller's conditional-fetch state (HIVE-1959). Route callers pass
+// none, which clears it, so the next poll does one full fetch and stores it again.
+export async function upsertPodcastFromFeed(db, feedUrl, feed, cache = {}) {
+  await ensureFeedCacheColumns(db);
   const artwork = toHttps(feed.itunesImage || feed.imageUrl || null);
 
   const podResult = await db.query(`
-    INSERT INTO podcasts (feed_url, title, author, description, artwork_url, link, language, last_fetched, last_build_date)
-    VALUES ($1, $2, $3, $4, $5, $6, $7, NOW(), $8)
+    INSERT INTO podcasts (feed_url, title, author, description, artwork_url, link, language, last_fetched, last_build_date, http_etag, http_last_modified, content_hash)
+    VALUES ($1, $2, $3, $4, $5, $6, $7, NOW(), $8, $9, $10, $11)
     ON CONFLICT (feed_url) DO UPDATE SET
       title = EXCLUDED.title,
       author = EXCLUDED.author,
@@ -19,6 +23,9 @@ export async function upsertPodcastFromFeed(db, feedUrl, feed) {
       language = EXCLUDED.language,
       last_fetched = NOW(),
       last_build_date = EXCLUDED.last_build_date,
+      http_etag = EXCLUDED.http_etag,
+      http_last_modified = EXCLUDED.http_last_modified,
+      content_hash = EXCLUDED.content_hash,
       error_count = 0
     RETURNING id
   `, [
@@ -30,6 +37,9 @@ export async function upsertPodcastFromFeed(db, feedUrl, feed) {
     feed.link || null,
     feed.language || null,
     feed.lastBuildDate ? new Date(feed.lastBuildDate) : null,
+    cache.etag || null,
+    cache.lastModified || null,
+    cache.hash || null,
   ]);
 
   const podcastId = podResult.rows[0].id;

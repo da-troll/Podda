@@ -94,6 +94,30 @@ test('pollFeeds respects batchSize LIMIT and skips backed-off feeds', async () =
     }),
   });
 
-  assert.equal(queries[0].params[0], 8);
-  assert.deepEqual(stats, { checked: 2, updated: 1, failed: 0 });
+  assert.equal(queries.find((q) => q.sql.includes('LIMIT')).params[0], 8);
+  assert.deepEqual(stats, { checked: 2, updated: 1, unchanged: 0, failed: 0 });
+});
+
+test('fetchFeed sends conditional headers and reports a 304 (HIVE-1959)', async () => {
+  const { fetchFeed } = await import('./feed-utils.mjs');
+  let headers;
+  const res304 = await fetchFeed('https://f.example.com/a', 1000, async (_u, init) => { headers = init.headers; return new Response(null, { status: 304 }); }, { etag: '"abc"', lastModified: 'Wed, 02 Dec 2026 10:00:00 GMT' });
+  assert.deepEqual(res304, { notModified: true });
+  assert.equal(headers['If-None-Match'], '"abc"');
+  assert.equal(headers['If-Modified-Since'], 'Wed, 02 Dec 2026 10:00:00 GMT');
+
+  const res200 = await fetchFeed('https://f.example.com/a', 1000, async (_u, init) => { headers = init.headers; return new Response('<rss/>', { status: 200, headers: { ETag: '"v2"', 'Last-Modified': 'Thu, 03 Dec 2026 10:00:00 GMT' } }); });
+  assert.equal(headers['If-None-Match'], undefined);
+  assert.equal(res200.etag, '"v2"');
+  assert.equal(res200.lastModified, 'Thu, 03 Dec 2026 10:00:00 GMT');
+});
+
+test('isDbUnavailableError: connection classes yes, query errors no', async () => {
+  const { isDbUnavailableError } = await import('./db.mjs');
+  assert.ok(isDbUnavailableError(new Error('Connection terminated unexpectedly')));
+  assert.ok(isDbUnavailableError(Object.assign(new Error('x'), { code: '08006' })));
+  assert.ok(isDbUnavailableError(Object.assign(new Error('x'), { code: '53300' })));
+  assert.ok(isDbUnavailableError(Object.assign(new Error('x'), { code: '57P01' })));
+  assert.ok(!isDbUnavailableError(Object.assign(new Error('syntax error'), { code: '42601' })));
+  assert.ok(!isDbUnavailableError(Object.assign(new Error('duplicate key'), { code: '23505' })));
 });

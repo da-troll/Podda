@@ -172,23 +172,33 @@ export function parseFeedXml(xml) {
 }
 
 // Fetch RSS with timeout and redirect handling
-export async function fetchFeed(url, timeoutMs = 10000, fetchImpl = fetch) {
+// validators: the ETag / Last-Modified stored from the previous 200, sent as
+// If-None-Match / If-Modified-Since. A 304 returns { notModified: true }.
+export async function fetchFeed(url, timeoutMs = 10000, fetchImpl = fetch, validators = {}) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const headers = { 'User-Agent': 'Podda/1.0 (podcast aggregator)' };
+  if (validators.etag) headers['If-None-Match'] = validators.etag;
+  if (validators.lastModified) headers['If-Modified-Since'] = validators.lastModified;
 
   try {
-    const res = await fetchImpl(url, {
-      signal: controller.signal,
-      redirect: 'follow',
-      headers: {
-        'User-Agent': 'Podda/1.0 (podcast aggregator)',
-      },
-    });
+    const res = await fetchImpl(url, { signal: controller.signal, redirect: 'follow', headers });
+    if (res.status === 304) return { notModified: true };
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const finalUrl = res.url || url;
     const xml = await res.text();
-    return { xml, finalUrl, redirected: finalUrl !== url };
+    return {
+      xml,
+      finalUrl,
+      redirected: finalUrl !== url,
+      etag: res.headers?.get?.('etag') || null,
+      lastModified: res.headers?.get?.('last-modified') || null,
+    };
   } finally {
     clearTimeout(timer);
   }
+}
+
+export function contentHash(xml) {
+  return crypto.createHash('sha256').update(xml).digest('hex');
 }

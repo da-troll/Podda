@@ -47,6 +47,8 @@ async function request<T>(path: string, options?: RequestInit): Promise<T> {
     const body = await res.json().catch(() => ({ error: res.statusText }));
     // An Authentik user with no Podda account: a static screen, never a redirect.
     if (res.status === 403 && body.error === 'not_linked') window.dispatchEvent(new Event('podda:not-linked'));
+    // HIVE-1959: the Worker could not reach the database; show that, not a sign-in screen.
+    else if (res.status === 503 && body.code === 'db_unavailable') window.dispatchEvent(new Event('podda:db-unavailable'));
     else if (web && res.status === 401) reloadForAuth();
     throw new Error(body.error || `HTTP ${res.status}`);
   }

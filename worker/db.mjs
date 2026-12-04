@@ -4,26 +4,62 @@ import { Client } from 'pg';
  * Per-request PostgreSQL client wrapper safe for Cloudflare Workers + Hyperdrive.
  * Connects lazily on first query/transaction and must be closed at request end.
  */
+// HIVE-1959: errors that mean "the database cannot be reached" (connect failure,
+// dropped connection, Hyperdrive daily cap, Postgres class 08/53/57P0x), as
+// opposed to a bad query. index.mjs turns these into a 503, not a generic 500.
+const UNAVAILABLE_MESSAGE = /connection terminated|terminating connection|ECONNREFUSED|ECONNRESET|ETIMEDOUT|timeout expired|connection (refused|closed|reset)|too many connections|Hyperdrive|query limit/i;
+export function isDbUnavailableError(err) {
+  if (!err) return false;
+  if (err.dbUnavailable) return true;
+  const code = typeof err.code === 'string' ? err.code : '';
+  if (/^(08|53)/.test(code) || /^57P0[1-3]$/.test(code)) return true;
+  return UNAVAILABLE_MESSAGE.test(err.message || '');
+}
+
 export function createDb(connectionString) {
   let client = null;
   let connected = false;
+  let unavailable = false;
+
+  function mark(err) {
+    if (isDbUnavailableError(err)) {
+      unavailable = true;
+      err.dbUnavailable = true;
+    }
+    return err;
+  }
 
   async function ensureConnected() {
     if (!client) {
-      if (!connectionString) throw new Error('Database connection string is not configured');
+      if (!connectionString) {
+        unavailable = true;
+        throw Object.assign(new Error('Database connection string is not configured'), { dbUnavailable: true });
+      }
       client = new Client({ connectionString });
     }
     if (!connected) {
-      await client.connect();
+      try {
+        await client.connect();
+      } catch (err) {
+        client = null; // a failed pg Client cannot be reused
+        err.dbUnavailable = true;
+        unavailable = true;
+        throw err;
+      }
       connected = true;
     }
     return client;
   }
 
   return {
+    get unavailable() { return unavailable; },
     async query(text, params) {
       const c = await ensureConnected();
-      return c.query(text, params);
+      try {
+        return await c.query(text, params);
+      } catch (err) {
+        throw mark(err);
+      }
     },
     async transaction(fn) {
       const c = await ensureConnected();
@@ -34,7 +70,7 @@ export function createDb(connectionString) {
         return result;
       } catch (err) {
         await c.query('ROLLBACK').catch(() => {});
-        throw err;
+        throw mark(err);
       }
     },
     async close() {
@@ -45,6 +81,25 @@ export function createDb(connectionString) {
       client = null;
     },
   };
+}
+
+// HIVE-1959 conditional-fetch state per podcast. Also applied at runtime by
+// ensureFeedCacheColumns (before any podcasts write) because the Worker has no
+// migration step of its own.
+export const FEED_CACHE_COLUMNS_SQL = `
+  ALTER TABLE podcasts
+    ADD COLUMN IF NOT EXISTS http_etag TEXT,
+    ADD COLUMN IF NOT EXISTS http_last_modified TEXT,
+    ADD COLUMN IF NOT EXISTS content_hash TEXT
+`;
+
+// Once per isolate; stays false after a failure so the next caller retries.
+let feedCacheColumnsReady = false;
+export function resetFeedCacheColumnsFlag() { feedCacheColumnsReady = false; }
+export async function ensureFeedCacheColumns(db) {
+  if (feedCacheColumnsReady) return;
+  await db.query(FEED_CACHE_COLUMNS_SQL);
+  feedCacheColumnsReady = true;
 }
 
 /**
@@ -91,6 +146,8 @@ export async function initDB(db) {
         created_at TIMESTAMPTZ DEFAULT NOW()
       );
     `);
+
+    await client.query(FEED_CACHE_COLUMNS_SQL);
 
     await client.query(`
       CREATE TABLE IF NOT EXISTS episodes (

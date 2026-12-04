@@ -165,3 +165,49 @@ test('Admin x-api-key and fallback stream proxy work end-to-end in Hono', async 
   assert.equal(streamRes.headers.get('content-range'), 'bytes 0-3/100');
   assert.equal(await streamRes.text(), 'mp3!');
 });
+
+// HIVE-1959: an unreachable database is a clear 503, not a generic 500.
+function downDb() {
+  let unavailable = false;
+  return {
+    get unavailable() { return unavailable; },
+    async query() {
+      unavailable = true;
+      throw Object.assign(new Error('Connection terminated unexpectedly'), { dbUnavailable: true });
+    },
+    async transaction() { return this.query(); },
+    async close() {},
+  };
+}
+
+test('DB unreachable: the login lookup returns 503 db_unavailable (JSON for fetch, HTML for a navigation)', async () => {
+  const app = createApp({
+    createDbFn: () => downDb(),
+    verifyBearerFn: async () => ({ ok: true, sub: 'uid-daniel' }),
+  });
+  const api = await app.request('https://podda.trollefsen.com/api/auth/me', { headers: { Authorization: 'Bearer good' } }, ENV);
+  assert.equal(api.status, 503);
+  assert.equal(api.headers.get('Retry-After'), '300');
+  const body = await api.json();
+  assert.equal(body.code, 'db_unavailable');
+  assert.match(body.error, /Can't reach data/);
+
+  const nav = await app.request('https://podda.trollefsen.com/api/auth/me', { headers: { Authorization: 'Bearer good', Accept: 'text/html,application/xhtml+xml' } }, ENV);
+  assert.equal(nav.status, 503);
+  assert.match(nav.headers.get('Content-Type'), /text\/html/);
+  assert.match(await nav.text(), /Can't reach data right now/);
+});
+
+test('control: a non-connection DB error stays a 500 (not every failure is "unavailable")', async () => {
+  const app = createApp({
+    createDbFn: () => ({
+      unavailable: false,
+      async query() { throw Object.assign(new Error('syntax error at or near "SELEC"'), { code: '42601' }); },
+      async transaction() { return this.query(); },
+      async close() {},
+    }),
+    verifyBearerFn: async () => ({ ok: true, sub: 'uid-daniel' }),
+  });
+  const res = await app.request('https://podda.trollefsen.com/api/auth/me', { headers: { Authorization: 'Bearer good' } }, ENV);
+  assert.equal(res.status, 500);
+});

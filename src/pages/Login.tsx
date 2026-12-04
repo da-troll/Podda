@@ -26,6 +26,22 @@ export function NotLinked() {
   );
 }
 
+// Screen for a 503 db_unavailable (HIVE-1959): the database is down or over its
+// daily query cap. One manual retry button, no automatic reload loop.
+export function DataUnavailable() {
+  return (
+    <div className="login-page">
+      <div className="login-form">
+        <div className="login-brand">
+          <img src="/podda-logo.png" alt="podda" className="brand-logo brand-logo--login" />
+        </div>
+        <p className="login-note">Can't reach data right now. Your library is safe; try again in a little while.</p>
+        <button type="button" className="btn-primary" onClick={() => window.location.reload()}>Try again</button>
+      </div>
+    </div>
+  );
+}
+
 export function Login() {
   const { signIn } = useAuthContext();
 
