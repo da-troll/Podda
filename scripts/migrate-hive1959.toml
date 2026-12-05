@@ -1,0 +1,9 @@
+name = "podda-migrate-hive1959"
+main = "migrate-hive1959-worker.mjs"
+compatibility_date = "2026-01-01"
+compatibility_flags = ["nodejs_compat"]
+workers_dev = true
+
+[[hyperdrive]]
+binding = "HYPERDRIVE"
+id = "edfa1107785d462c802fd3461b78b04d"

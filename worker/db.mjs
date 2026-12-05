@@ -83,24 +83,15 @@ export function createDb(connectionString) {
   };
 }
 
-// HIVE-1959 conditional-fetch state per podcast. Also applied at runtime by
-// ensureFeedCacheColumns (before any podcasts write) because the Worker has no
-// migration step of its own.
+// HIVE-1959 conditional-fetch state per podcast. Applied only by initDB
+// (scripts/init-db.mjs, or scripts/migrate-hive1959-worker.mjs without a DATABASE_URL), never at runtime: even a
+// no-op ADD COLUMN IF NOT EXISTS takes an ACCESS EXCLUSIVE lock on podcasts.
 export const FEED_CACHE_COLUMNS_SQL = `
   ALTER TABLE podcasts
     ADD COLUMN IF NOT EXISTS http_etag TEXT,
     ADD COLUMN IF NOT EXISTS http_last_modified TEXT,
     ADD COLUMN IF NOT EXISTS content_hash TEXT
 `;
-
-// Once per isolate; stays false after a failure so the next caller retries.
-let feedCacheColumnsReady = false;
-export function resetFeedCacheColumnsFlag() { feedCacheColumnsReady = false; }
-export async function ensureFeedCacheColumns(db) {
-  if (feedCacheColumnsReady) return;
-  await db.query(FEED_CACHE_COLUMNS_SQL);
-  feedCacheColumnsReady = true;
-}
 
 /**
  * Idempotent database schema + data migrations.

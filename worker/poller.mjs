@@ -1,6 +1,5 @@
 import { fetchFeed, parseFeedXml, contentHash } from './feed-utils.mjs';
 import { upsertPodcastFromFeed } from './routes/podcasts.mjs';
-import { ensureFeedCacheColumns } from './db.mjs';
 
 const DEFAULT_BATCH_SIZE = 8;
 
@@ -14,8 +13,6 @@ const DEFAULT_BATCH_SIZE = 8;
  * (+1 if the feed URL moved). poller.test.mjs pins this.
  */
 export async function pollFeeds(db, { batchSize = DEFAULT_BATCH_SIZE, fetchFeedFn = fetchFeed, rand = Math.random } = {}) {
-  await ensureFeedCacheColumns(db);
-
   const result = await db.query(`
     SELECT id, feed_url, error_count, last_build_date, http_etag, http_last_modified, content_hash FROM podcasts
     WHERE last_fetched IS NULL OR last_fetched < NOW() - INTERVAL '25 minutes'

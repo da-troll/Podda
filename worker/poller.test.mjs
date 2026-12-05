@@ -3,7 +3,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { pollFeeds } from './poller.mjs';
-import { resetFeedCacheColumnsFlag } from './db.mjs';
 import { contentHash } from './feed-utils.mjs';
 
 function feedXml(n, { buildDate = 'Thu, 03 Dec 2026 10:00:00 GMT' } = {}) {
@@ -34,12 +33,11 @@ const basePodcast = {
   last_build_date: null, http_etag: null, http_last_modified: null, content_hash: null,
 };
 
-// Queries spent on a run's fixed cost: the schema ensure (first run per isolate) + the stale SELECT.
+// A run's fixed cost is the stale SELECT; the rest is per feed.
 async function poll(podcast, fetchFeedFn) {
-  resetFeedCacheColumnsFlag();
   const db = countingDb(podcast);
   const stats = await pollFeeds(db, { fetchFeedFn });
-  return { db, stats, perFeed: db.queries.length - 2 };
+  return { db, stats, perFeed: db.queries.length - 1 };
 }
 
 test('budget: a changed feed costs 1 + ceil(items/500) queries, never one per item', async () => {
@@ -86,8 +84,7 @@ test('control: a changed hash AND a new lastBuildDate does run the upsert', asyn
   assert.ok(db.queries.some((q) => q.startsWith('INSERT INTO episodes')), db.queries.join(' | '));
 });
 
-test('a whole run of 8 changed 1200-item feeds stays within 2 + 8 * 4 queries', async () => {
-  resetFeedCacheColumnsFlag();
+test('a whole run of 8 changed 1200-item feeds stays within 1 + 8 * 4 queries', async () => {
   const feeds = Array.from({ length: 8 }, (_, i) => ({ ...basePodcast, id: i + 1, feed_url: `https://f.example.com/${i}` }));
   const queries = [];
   const db = {
@@ -101,40 +98,17 @@ test('a whole run of 8 changed 1200-item feeds stays within 2 + 8 * 4 queries', 
   };
   const xml = feedXml(1200);
   await pollFeeds(db, { fetchFeedFn: async (url) => ({ xml, finalUrl: url, redirected: false }) });
-  assert.ok(queries.length <= 2 + 8 * 4, `${queries.length} queries`);
+  assert.ok(queries.length <= 1 + 8 * 4, `${queries.length} queries`);
 });
 
-test('schema ensure runs once per isolate, and again after a failure', async () => {
-  resetFeedCacheColumnsFlag();
-  const seen = [];
-  let failAlter = true;
-  const db = {
-    async query(sql) {
-      seen.push(sql);
-      if (sql.includes('ALTER TABLE') && failAlter) throw new Error('permission denied');
-      return { rows: [] };
-    },
-  };
-  await assert.rejects(pollFeeds(db, {}), /permission denied/);
-  failAlter = false;
-  await pollFeeds(db, {});
-  await pollFeeds(db, {});
-  assert.equal(seen.filter((q) => q.includes('ALTER TABLE')).length, 2);
-});
-
-test('a route upsert (subscribe/refresh) ensures the cache columns before writing', async () => {
+test('the Worker never runs DDL: poller and route upsert are read-only on schema', async () => {
   const { upsertPodcastFromFeed } = await import('./routes/podcasts.mjs');
-  resetFeedCacheColumnsFlag();
-  const seen = [];
-  const db = {
-    async query(sql, params) {
-      seen.push(sql.trim().split(/\s+/).slice(0, 2).join(' '));
-      if (sql.includes('INSERT INTO podcasts')) return { rows: [{ id: 1 }] };
-      if (sql.includes('INSERT INTO episodes')) return { rows: params[1].map(() => ({ inserted: true })) };
-      return { rows: [] };
-    },
-  };
   const { parseFeedXml } = await import('./feed-utils.mjs');
-  await upsertPodcastFromFeed(db, 'https://f.example.com/x', parseFeedXml(feedXml(2)));
-  assert.deepEqual(seen.slice(0, 2), ['ALTER TABLE', 'INSERT INTO']);
+  const db = countingDb(basePodcast);
+  const xml = feedXml(3);
+  await pollFeeds(db, { fetchFeedFn: async () => ({ xml, finalUrl: basePodcast.feed_url, redirected: false }) });
+  await upsertPodcastFromFeed(db, 'https://f.example.com/x', parseFeedXml(xml));
+  assert.ok(db.queries.some((q) => q.startsWith('INSERT INTO episodes')), 'control: the run wrote');
+  const ddl = db.queries.filter((q) => /^(ALTER|CREATE|DROP)\b/i.test(q));
+  assert.deepEqual(ddl, [], 'DDL takes ACCESS EXCLUSIVE locks; it belongs in initDB / scripts/migrate-hive1959-worker.mjs');
 });

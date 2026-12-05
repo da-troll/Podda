@@ -1,6 +1,5 @@
 import { Hono } from 'hono';
 import { requireAuth } from '../auth.mjs';
-import { ensureFeedCacheColumns } from '../db.mjs';
 import { parseDuration, fallbackGuid, fetchFeed, parseFeedXml, extractEnclosure } from '../feed-utils.mjs';
 
 const toHttps = (url) => (url ? url.replace(/^http:\/\//i, 'https://') : null);
@@ -8,7 +7,6 @@ const toHttps = (url) => (url ? url.replace(/^http:\/\//i, 'https://') : null);
 // cache: the poller's conditional-fetch state (HIVE-1959). Route callers pass
 // none, which clears it, so the next poll does one full fetch and stores it again.
 export async function upsertPodcastFromFeed(db, feedUrl, feed, cache = {}) {
-  await ensureFeedCacheColumns(db);
   const artwork = toHttps(feed.itunesImage || feed.imageUrl || null);
 
   const podResult = await db.query(`
